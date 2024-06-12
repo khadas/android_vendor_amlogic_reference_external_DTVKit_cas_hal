@@ -56,7 +56,7 @@ static dvb_dmx_t g_dvb_dmx;
 
 static long long tm_to_ns(struct timespec tm)
 {
-  return tm.tv_sec * 1000000000 + tm.tv_nsec;
+  return (long long)(tm.tv_sec) * 1000000000 + tm.tv_nsec;
 }
 
 static struct timespec ns_to_tm(long long ns)
@@ -313,7 +313,7 @@ int am_dmx_free_filter(int dev_no, int fhandle)
     int ret = -1;
     dvb_dmx_filter_t *filter = NULL;
     struct timespec start_tm;
-    struct timespec end_tm;
+    struct timespec end_tm,end_tm2;
     int timeout_ms = 10;
 
 
@@ -325,14 +325,15 @@ int am_dmx_free_filter(int dev_no, int fhandle)
     {
         if (pthread_self() != g_dvb_dmx.thread)
         {
+            CA_DEBUG(2, "%s wait for cb finished fhandle = %d", __FUNCTION__, fhandle);
+            clock_gettime(CLOCK_MONOTONIC, &start_tm);
+            end_tm = ns_to_tm(tm_to_ns(start_tm) + timeout_ms*1000000);
             while (filter->cb_running)
             {
-                CA_DEBUG(2, "%s wait for cb finished fhandle = %d", __FUNCTION__, fhandle);
-                clock_gettime(CLOCK_MONOTONIC, &start_tm);
-                end_tm = ns_to_tm(tm_to_ns(start_tm) + timeout_ms*1000000);
-
                 pthread_cond_timedwait(&g_dvb_dmx.cond, &g_dvb_dmx.lock, &end_tm);
-                break;
+                clock_gettime(CLOCK_MONOTONIC, &end_tm2);
+                if (tm_to_ns(end_tm2) >= tm_to_ns(end_tm))
+                    break;
             }
         }
 

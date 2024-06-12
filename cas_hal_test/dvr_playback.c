@@ -75,7 +75,7 @@ static void *inject_thread(void *arg)
     crypto_para.offset = 0;
     crypto_para.type = CRYPTO_TYPE_DECRYPT;
     if (strlen(tspath) > 512) {
-        INF("%s tspath size is too large: %s, size:%d\n", __func__, tspath, strlen(tspath));
+        INF("%s tspath size is too large: %s, size:%#zx\n", __func__, tspath, strlen(tspath));
         close(fd);
         return NULL;
     }
@@ -113,7 +113,7 @@ static void *inject_thread(void *arg)
                 &sec_buf,
                 &sec_buf_size);
         if (!secmem_session) {
-        INF("cas playback failed. secmem_session:%#x\n", secmem_session);
+        INF("cas playback failed. secmem_session:%#zx\n", secmem_session);
         close(fd);
         return NULL;
         }
@@ -325,7 +325,7 @@ int ext_dvr_playback(const char *path, CasHandle cas_handle)
         cas_handle,
         &cas_session,
         SERVICE_PVR_PLAY);
-    INF("%s open cas session:%#x, start cas\n", __func__, cas_session);
+    INF("%s open cas session:%#zx, start cas\n", __func__, cas_session);
 
      /*open TsPlayer*/
     {

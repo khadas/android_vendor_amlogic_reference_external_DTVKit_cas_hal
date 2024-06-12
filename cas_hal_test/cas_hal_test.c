@@ -358,7 +358,7 @@ int init_tsplayer_inject(dvb_service_info_t *prog)
     }
 
     play.player_session = session;
-    INF("%s ret:%d, session:%#x\n", __func__, ret, session);
+    INF("%s ret:%d, session:%#zx\n", __func__, ret, session);
 
     return 0;
 }
@@ -792,7 +792,7 @@ static int start_liveplay(dvb_service_info_t *prog)
         AmTsPlayer_setParams(player_session, AM_TSPLAYER_KEY_AUDIO_SECLEVEL, &seclev);
         CA_DEBUG(1,"%s secure level: %#x\n ", __func__, seclev);
     }
-    INF("AmTsPlayer_setSurface player_session is 0x%x,  video_tunnel_id is 0x%d\n", player_session, video_tunnel_id);
+    INF("AmTsPlayer_setSurface player_session is %#zx,  video_tunnel_id is 0x%d\n", player_session, video_tunnel_id);
     ret = AmTsPlayer_setSurface(player_session, (void *)&video_tunnel_id);
     ret |= AmTsPlayer_getInstansNo(player_session, &num);
     ret |= AmTsPlayer_setWorkMode(player_session, TS_PLAYER_MODE_NORMAL);
@@ -806,7 +806,7 @@ static int start_liveplay(dvb_service_info_t *prog)
                 AM_TSPLAYER_KEY_SET_AUDIO_PATCH_MANAGE_MODE,
                 &audio_mode);
 #endif
-    INF("create tsplayer success. session:%#x instance_no:%d ret:%d\r\n", player_session, num, ret);
+    INF("create tsplayer success. session:%#zx instance_no:%d ret:%d\r\n", player_session, num, ret);
 
     memset(&vparam, 0, sizeof(vparam));
     vparam.codectype = prog->i_vformat;
@@ -993,7 +993,7 @@ static int start_recording(int dev_no, dvb_service_info_t *prog, char *tspath)
             }
             recorder[dev_no].secmem_session = secmem_session;
 
-            INF("set dvr recording secmem addr:%#x size:%#x\n", (uint32_t)buf, secmem_size);
+            INF("set dvr recording secmem addr:%#zx size:%#x\n", (size_t)buf, secmem_size);
             error = dvr_wrapper_set_record_secure_buffer(recorder_session, buf, secmem_size);
             if (error) {
                 ERR("dvr_wrapper_set_record_secure_buffer failed\n");
@@ -1554,7 +1554,7 @@ static int start_playback(void *params, int scrambled, int pause)
             g_cas_handle,
             &play.cas_session,
             service_type);
-        INF("%s open cas session:%#x, start cas, return:%d\n",
+        INF("%s open cas session:%#zx, start cas, return:%d\n",
             __func__, play.cas_session, error);
 
         AM_CA_RegisterEventCallback(play.cas_session, cas_event_cb);
@@ -1573,7 +1573,7 @@ static int start_playback(void *params, int scrambled, int pause)
                     &sec_buf,
                     &sec_buf_size);
             if (!play.secmem_session) {
-                ERR("cas playback failed. secmem_session:%#x\n", play.secmem_session);
+                ERR("cas playback failed. secmem_session:%#zx\n", play.secmem_session);
             }
         }
     }
@@ -2011,8 +2011,8 @@ int main(int argc, char *argv[])
 
         gInjectRunning = 0;
         prog = aml_get_program(prog_idx);
-        INF("try to play program:%d handle:%x, secure_dvr=%d,prog->scrambled=%d\r\n",
-            prog_idx, (uint32_t)prog, secure_dvr, prog->scrambled);
+        INF("try to play program:%d handle:%#zx, secure_dvr=%d,prog->scrambled=%d\r\n",
+            prog_idx, (size_t)prog, secure_dvr, prog->scrambled);
         if (prog && is_live(mode)) {
             if (secure_dvr) {
                 prog->scrambled = 1;
@@ -2154,7 +2154,7 @@ int main(int argc, char *argv[])
                     }
 #endif
                     prog = aml_get_program(prog_idx);
-                    INF("try to record program:%d handle:%x\r\n", prog_idx, (uint32_t)prog);
+                    INF("try to record program:%d handle:%#zx\r\n", prog_idx, (size_t)prog);
                     if (prog) {
                         if (isIPTV) {
                             prog->service_type = IPTV_TYPE;

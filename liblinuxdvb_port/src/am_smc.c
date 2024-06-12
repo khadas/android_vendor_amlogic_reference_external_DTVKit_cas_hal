@@ -298,9 +298,13 @@ int AM_SMC_Open(int dev_no, const AM_SMC_OpenPara_t *para)
     }
     pthread_mutex_init(&dev->lock, NULL);
     pthread_cond_init(&dev->cond, NULL);
+    pthread_mutex_lock(&dev->lock);
     dev->enable_thread = para->enable_thread;
     dev->openned = 1;
     dev->flags = 0;
+    dev->flags = 0;
+    pthread_mutex_unlock(&dev->lock);
+
     if (dev->enable_thread) {
         if (pthread_create(&dev->status_thread, NULL, smc_status_thread, dev)) {
             CA_DEBUG(1, "cannot create the status monitor thread");
