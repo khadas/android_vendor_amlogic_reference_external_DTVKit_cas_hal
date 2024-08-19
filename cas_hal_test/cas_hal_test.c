@@ -275,7 +275,7 @@ static int fend_lock(int dev_no, int freqM, int sym)
     int fend_id = -1;
     int wait_time = 3;
     dmd_delivery_t delivery;
-    dmd_tuner_event_t status;
+    dmd_tuner_event_t status = TUNER_STATE_UNKNOWN;
 
     if (open_fend(dev_no, &fend_id)) {
         ERR("fend open failed\n");
@@ -310,7 +310,14 @@ static int fend_lock(int dev_no, int freqM, int sym)
             break;
     }
 
-    return 0;
+    if (status == TUNER_STATE_LOCKED) {
+        return 0;
+    }
+    else {
+        ERR("Try 3 times but lock failed, status:%d\n", status);
+        close_fend(fend_id);
+        return -1;
+    }
 }
 
 int init_tsplayer_inject(dvb_service_info_t *prog)
@@ -1802,6 +1809,10 @@ static int cas_test_term(void)
     } else if (has_playback(mode)) {
         stop_playback();
     }
+
+    if (g_cas_handle) {
+        AM_CA_Term(g_cas_handle);
+    }
 #ifdef ANDROID
     property_set("vendor.amtsplayer.pipeline", "1");
     property_set("vendor.dtv.audio.skipamadec", "true");
@@ -1979,7 +1990,12 @@ int main(int argc, char *argv[])
             }
             dvb_set_demux_source(DMX_DEV_NO, dmx_src);
 
-            fend_lock(fend_dev_no, freqM, sym);
+            ret = fend_lock(fend_dev_no, freqM, sym);
+            if (ret) {
+                INF("@@@fend_lock failed and exit with %d\n", ret);
+                cas_test_term();
+                exit(0);
+            }
         } else {
             dvb_service_info_t prog;
 
