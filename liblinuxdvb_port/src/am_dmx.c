@@ -212,6 +212,7 @@ int am_dmx_init(void)
     pthread_cond_init(&g_dvb_dmx.cond, NULL);
     g_dvb_dmx.running = 1;
     pthread_create(&g_dvb_dmx.thread, NULL, dmx_data_thread, &g_dvb_dmx);
+    pthread_setname_np(g_dvb_dmx.thread, "dmx_filter_data");
 
     return 0;
 }
