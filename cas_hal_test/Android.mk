@@ -28,6 +28,11 @@ ifeq ($(shell test $(PLATFORM_SDK_VERSION) -ge 31&& echo OK),OK)
 else
     LOCAL_C_INCLUDES += vendor/amlogic/common/libdvr/include
 endif
+ifeq ($(filter T950D5 T950D5Z, $(BOARD_AML_SOC_TYPE)),)
+LOCAL_CFLAGS += -DSMP_SUPPORTED
+else
+LOCAL_CFLAGS += -DNOSMP_SUPPORTED
+endif
 
 
 ifeq ($(shell test $(PLATFORM_SDK_VERSION) -ge 30&& echo OK),OK)

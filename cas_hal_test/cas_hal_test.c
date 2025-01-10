@@ -1884,9 +1884,15 @@ int main(int argc, char *argv[])
     if (nosmp) {
         g_nosmp = atoi(nosmp);
         if (g_nosmp) {
-            INF("No smp part such as S1A.\n");
+            INF("Env command config No smp part such as S1A T6d etc.\n");
             pfilename = "/mnt/pvrdisk/timeshifting.ts";
         }
+    }
+    else {
+#ifdef NOSMP_SUPPORTED
+        g_nosmp = 1;
+        INF("No smp part is found such as S1A T6d etc.\n");
+#endif
     }
 
     if (argc < 3) {
