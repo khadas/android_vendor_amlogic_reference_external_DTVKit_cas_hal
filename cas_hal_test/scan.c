@@ -54,9 +54,9 @@ int file_read(const char *name, char *buf, int len)
 
 static uint32_t time_ms(void)
 {
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return tv.tv_sec * 1000 + tv.tv_usec / 1000;
+    struct timespec tv;
+    clock_gettime(CLOCK_MONOTONIC, &tv);
+    return tv.tv_sec * 1000 + tv.tv_nsec / 1000000;
 }
 
 static int parse_pat_section( const uint8_t *data, int sec_len, void *user_data )

@@ -331,7 +331,7 @@ int am_dmx_free_filter(int dev_no, int fhandle)
             end_tm = ns_to_tm(tm_to_ns(start_tm) + timeout_ms*1000000);
             while (filter->cb_running)
             {
-                pthread_cond_timedwait(&g_dvb_dmx.cond, &g_dvb_dmx.lock, &end_tm);
+                pthread_cond_clockwait(&g_dvb_dmx.cond, &g_dvb_dmx.lock, CLOCK_MONOTONIC, &end_tm);
                 clock_gettime(CLOCK_MONOTONIC, &end_tm2);
                 if (tm_to_ns(end_tm2) >= tm_to_ns(end_tm))
                     break;
