@@ -163,6 +163,32 @@ int ca_set_scb(int devno, int index, int scb, int scb_as_is)
     return 0;
 }
 
+int ca_set_algo(int devno, int index, int algo)
+{
+    int ret = 0;
+    int fd = 0;
+    struct ca_sc2_descr_ex desc;
+
+    CA_DEBUG(1, "ca_set_algo, index:%d, :%d\n", index, algo);
+
+    desc.cmd = CA_SET_ALGO;
+    desc.params.algo_params.ca_index = index;
+    desc.params.algo_params.algo = algo;
+
+    if (devno >= MAX_DSC_DEV || !rec_dsc_dev[devno].used) {
+        CA_DEBUG(1, " ca_set_algo fail\n");
+        return -1;
+    }
+    fd = rec_dsc_dev[devno].fd;
+    ret = ioctl(fd, CA_SC2_SET_DESCR_EX, &desc);
+    if (ret != 0) {
+        CA_DEBUG(1, " ca_set_algo ioctl fail, ret:0x%0x\n", ret);
+        return -1;
+    }
+
+    return 0;
+}
+
 int ca_close (int devno)
 {
     int fd = 0;
