@@ -326,6 +326,10 @@ int ext_dvr_playback(const char *path, CasHandle cas_handle)
         &cas_session,
         SERVICE_PVR_PLAY);
     INF("%s open cas session:%#zx, start cas\n", __func__, cas_session);
+    if (error) {
+        ERR("CAS open session failed. ret = %d\r\n", error);
+        return -1;
+    }
 
      /*open TsPlayer*/
     {

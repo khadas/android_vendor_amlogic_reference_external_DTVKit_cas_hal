@@ -1563,7 +1563,10 @@ static int start_playback(void *params, int scrambled, int pause)
             service_type);
         INF("%s open cas session:%#zx, start cas, return:%d\n",
             __func__, play.cas_session, error);
-
+        if (error) {
+            ERR("CAS open session failed. ret = %d\r\n", error);
+            return -1;
+        }
         AM_CA_RegisterEventCallback(play.cas_session, cas_event_cb);
 
         // dvr playback need set demux id to cas hal plugin
@@ -2070,11 +2073,22 @@ int main(int argc, char *argv[])
 
         dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_DMA0);
 
-        start_playback(tspath, scrambled, 0);
+        ret = start_playback(tspath, scrambled, 0);
+        if (ret) {
+            INF("@@@start_playback failed and exit with %d\n", ret);
+            cas_test_term();
+            exit(0);
+        }
     } else if (is_ext_playback(mode)) {
         INF("try to play file:%s\r\n", tspath);
         dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_DMA0);
-        ext_dvr_playback(tspath, g_cas_handle);
+        ret = ext_dvr_playback(tspath, g_cas_handle);
+        if (ret) {
+            INF("@@@ext_dvr_playback failed and exit with %d\n", ret);
+            cas_test_term();
+            exit(0);
+        }
+
     }
 
     sprintf(cmd, "mount -t debugfs debugfs /sys/kernel/debug");
@@ -2263,7 +2277,13 @@ int main(int argc, char *argv[])
                     INF("timeshift%d begin play\n", dvr_dev_no);
 
                     dvb_set_demux_source(DMX_DEV_NO_2ND, DVB_DEMUX_SOURCE_DMA1);
-                    start_playback(prog, prog->scrambled, 0);
+                    ret = start_playback(prog, prog->scrambled, 0);
+                    if (ret) {
+                        INF("@@@start_playback failed and exit with %d\n", ret);
+                        cas_test_term();
+                        exit(0);
+                    }
+
 
                 } else {
                     ERR("Not in live only mode, cannot enter timeshift\n");
