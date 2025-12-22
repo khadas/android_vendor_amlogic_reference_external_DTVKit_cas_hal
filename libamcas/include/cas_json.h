@@ -10,6 +10,9 @@
 #define ITEM_TEXT_SELECTOR  "textSelector"
 #define ITEM_SERVICE_INDEX  "serviceIndex"
 
+#define ITEM_GET_TSE_KEY_MODE "GetTseKeyMode"
+#define ITEM_TSE_KEY_MODE     "TseKeyMode"
+
 #define ITEM_PIN_STATE      "pinstate"
 #define ITEM_CHANGE_PIN     "changePin"
 #define ITEM_ORDER_PIN      "orderPin"
@@ -87,6 +90,7 @@
 
 #define ITEM_DVR_CAS_MODE   "casMode"
 #define ITEM_GET_CAS_MODE   "getCasMode"
+#define ITEM_SET_CAS_MODE   "SetCasMode"
 
 
 #define MAX_JSON_LEN (1024)

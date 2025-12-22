@@ -35,6 +35,7 @@ static int gInjectRunning = 1;
 static AM_CA_StoreRegion_t store_reg[16];
 static int32_t seclev = AM_TSPLAYER_DMX_FILTER_SEC_LEVEL2;
 extern int g_nosmp;
+extern int g_indexer;
 
 #ifdef MEDIASYNC
 extern bool CreateVideoTunnelId(int* id);
@@ -56,7 +57,7 @@ static void *inject_thread(void *arg)
     struct timespec start_ts, end_ts;
     am_tsplayer_input_buffer ibuf = {TS_INPUT_BUFFER_TYPE_SECURE, NULL, 0};
 
-    if (g_nosmp == 1) {
+    if (g_nosmp == 1 || g_indexer == 1) {
         ibuf.buf_type = TS_INPUT_BUFFER_TYPE_NORMAL;
     }
 
@@ -97,16 +98,25 @@ static void *inject_thread(void *arg)
         blksize = INJECT_LENGTH;
         sec_buf_size = INJECT_LENGTH;
     }
+    buf = malloc(blksize);
+    if (buf == NULL) {
+        ERR("malloc error!");
+        close(fd);
+        return NULL;
+    }
 
-    if (g_nosmp) {
+    if (g_indexer ) {
+        sec_buf = buf;
+        sec_buf_size = blksize;
+    } else if (g_nosmp) {
         sec_buf = malloc(blksize *2);
         if (sec_buf == NULL) {
             ERR("malloc error!");
             close(fd);
             return NULL;
         }
-    }
-    else {
+        sec_buf_size = blksize *2;
+    } else {
         secmem_session = AM_CA_CreateSecmem(
                 cas_session,
                 SERVICE_PVR_PLAY,
@@ -119,12 +129,7 @@ static void *inject_thread(void *arg)
         }
     }
 
-    buf = malloc(blksize);
-    if (buf == NULL) {
-        ERR("malloc error!");
-        close(fd);
-        return NULL;
-    }
+
     crypto_para.buf_out.addr = (size_t)sec_buf;
     crypto_para.buf_out.size = sec_buf_size;
     crypto_para.buf_in.addr = (size_t)buf;
@@ -190,6 +195,7 @@ static void *inject_thread(void *arg)
         } while(retry-- > 0);
 
         crypto_para.offset += kRwSize;
+        INF("inject length: 0x%x, next offset is 0x 0x%llx\n", kRwSize, crypto_para.offset);
     }
 
     free(buf);
@@ -315,7 +321,9 @@ int ext_dvr_playback(const char *path, CasHandle cas_handle)
          | AM_TSPLAYER_EVENT_TYPE_FIRST_FRAME_MASK,*/
       .drmmode = TS_INPUT_BUFFER_TYPE_SECURE,
     };
-    if (g_nosmp) {
+    if (g_indexer) {
+        init_param.drmmode =TS_INPUT_BUFFER_TYPE_TVP;
+    } else if (g_nosmp) {
         init_param.drmmode =TS_INPUT_BUFFER_TYPE_NORMAL;
     }
 
@@ -330,6 +338,13 @@ int ext_dvr_playback(const char *path, CasHandle cas_handle)
         ERR("CAS open session failed. ret = %d\r\n", error);
         return -1;
     }
+     AM_CA_PreParam_t preParam;
+     preParam.dmx_dev = 0;
+     preParam.stream_pids[0] = vpid;
+     preParam.stream_pids[1] = apid;
+     preParam.stream_num =2;
+
+     AM_CA_DVRSetPreParam(cas_session, &preParam);
 
      /*open TsPlayer*/
     {
@@ -409,10 +424,12 @@ int ext_dvr_playback_stop(void)
         pthread_join(gInjectThread, NULL);
     }
     if (cas_session) {
-        if (g_nosmp) {
+        if (g_indexer) {
+            /* do nothing. */
+        }else if (g_nosmp) {
             if (sec_buf) {
                 free (sec_buf);
-        }
+            }
         }
         else {
             AM_CA_DestroySecmem(cas_session, secmem_session);

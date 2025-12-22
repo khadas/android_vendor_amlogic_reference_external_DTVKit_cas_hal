@@ -80,6 +80,13 @@
 #define AV_DEV_NO (0)
 #define DSC_DEV_NO (0)
 #define DVR_DEV_NO (0)
+/*  Don't think about pip/fcc. two worst cases in record:
+	#1, live + double record: live 0, record 1, record 2
+	#2, timeshift + record: timeshift record use 0, timeshift playback use 1, another record use 2
+	For tse record:
+	0 and 1, tse_dmx_dev_id use dev 4, fta_dmx_dev_id use dev 5.
+	2 tse_dmx_dev_id use dev 6, fta_dmx_dev_id use dev 7.
+*/
 #define MAX_REC_NUM (4)
 
 #define VMX_CAS_STRING "Verimatrix"
@@ -90,7 +97,7 @@
 #define X4_INJECT_LENGTH (188*1024)
 #define X4_BLOCK_SIZE (188*1024)//same to asyncfifo flush size, it's enc block size and dec block size//65424
 #define DVR_STREAM_TYPE_TO_TYPE(_t) (((_t) >> 24) & 0xF)
-#define DVR_STREAM_TYPE_TO_FMT(_t)  ((_t) & 0xFFFFFF)
+#define DVR_STREAM_TYPE_TO_FMT(_t)  ((_t) & 0x8F)
 
 #define has_live(_m_)        ((_m_) & LIVE)
 #define has_live_local(_m_)  ((_m_) & LIVE_LOCAL)
@@ -146,6 +153,8 @@ static uint32_t inject_length = X4_INJECT_LENGTH;
 static uint32_t block_size = X4_BLOCK_SIZE;
 static const char* IOCTRL_INVOKE_GET_CAS_MODE = "{\"InvokeID\":3}";
 int g_nosmp = 0;
+int g_indexer = 0;
+int g_tse_key_mode [MAX_REC_NUM]= {-1, -1, -1, -1};
 
 //add for x4
 #define TSN_PATH            "/sys/class/stb/tsn_source"
@@ -167,6 +176,7 @@ static CasHandle g_cas_handle = 0;
 static CasTestSession play;
 static CasTestSession recorder[MAX_REC_NUM];
 static pthread_t gInjectThread;
+static pthread_t gScbUpdateThread[MAX_REC_NUM];
 static int running = 1;
 static int gInjectRunning = 0;
 static int g_frontend_id = -1;
@@ -181,6 +191,7 @@ static int output_control_test_config(
     uint8_t cgmsa,
     uint8_t emicci);
 static bool get_cas_mode(CasSession session);
+static int get_tse_key_mode(CasSession session);
 static AM_RESULT cas_event_cb(CasSession session, char *json);
 static void video_callback(void *user_data, am_tsplayer_event *event);
 extern int ext_dvr_playback_stop(void);
@@ -417,6 +428,52 @@ static void *inject_thread(void *arg)
     return NULL;
 }
 
+static void *scbUpdate_thread(void *arg)
+{
+    int tse_key_mode = -1;
+    int dev_no = *(int*)arg;
+    free (arg);
+    int record_is_running =1;
+    int error = 0;
+
+    while (record_is_running) {
+        if (recorder[dev_no].cas_session) {
+            tse_key_mode = get_tse_key_mode(recorder[dev_no].cas_session);
+        }else {
+            INF("record [%d]has been closed. return", dev_no);
+            return NULL;
+        }
+        switch (tse_key_mode) {
+        case 0:
+        case 2:
+            tse_key_mode = 2;
+        break;
+        case 1:
+        case 3:
+            tse_key_mode = 3;
+        break;
+        default:
+            INF("invalid tse key mode = %d. Quit scb thread! ", tse_key_mode);
+            return NULL;
+        }
+        if (tse_key_mode != g_tse_key_mode[dev_no]) {
+            INF("record [%d]:tse_key_mode update:%d -> %d\n", dev_no, g_tse_key_mode[dev_no], tse_key_mode);
+            error = dvr_wrapper_ioctl_record(recorder[dev_no].dvr_session, DVR_RECORD_CMD_ENC_CHANGE_SCB , &tse_key_mode, sizeof(tse_key_mode));
+            if (error) {
+                INF("Set scb fail = (%#x)", error);
+                return NULL;
+            }
+            g_tse_key_mode[dev_no] = tse_key_mode;
+        }
+        usleep(400000);/* 400ms */
+
+        record_is_running = rec_status & (1 << dev_no);
+
+    }
+    INF("exit %s\n", __func__);
+    return NULL;
+}
+
 static int dvb_init(void)
 {
     int ret;
@@ -492,6 +549,7 @@ static DVR_Result_t encrypt_callback(DVR_CryptoParams_t *params, void *userdata)
     clock_gettime(CLOCK_MONOTONIC, &start_ts);
 
     ret = AM_CA_DVREncrypt(cas_session, cryptoPara);
+
     if (ret) {
         cryptoPara->buf_len = 0;
         cryptoPara->buf_out.size = 0;
@@ -508,8 +566,7 @@ static DVR_Result_t encrypt_callback(DVR_CryptoParams_t *params, void *userdata)
      }
     return 0;
 }
-
-static DVR_Result_t decrypt_callback(DVR_CryptoParams_t *params, void *userdata)
+static DVR_Result_t decrypt_block_callback(DVR_CryptoParams_t *params, void *userdata)
 {
     int ret;
     UNUSED(userdata);
@@ -557,6 +614,69 @@ static DVR_Result_t decrypt_callback(DVR_CryptoParams_t *params, void *userdata)
                 cryptoPara->buf_len);
     }
 
+    return 0;
+}
+
+static DVR_Result_t decrypt_tse_callback(DVR_CryptoParams_t *params, void *userdata)
+{
+    int ret;
+    UNUSED(userdata);
+
+    AM_CA_CryptoPara_t *cryptoPara = (AM_CA_CryptoPara_t *)params;
+    //INF("%s cryptoPara->new_position %d， cryptoPara->offset %lld. \n", __func__, cryptoPara->new_position, cryptoPara->offset);
+
+    if ((cryptoPara->new_position) || (cryptoPara->offset == 0)) {
+        INF("%sAM_CA_DVRReplay is called \n", __func__);
+
+        ret = AM_CA_DVRReplay(play.cas_session, cryptoPara);
+        if (ret) {
+            INF("%s AM_CA_DVRReplay return failed ret %d\n", __func__, ret);
+            return -1;
+        }
+        if (!play.replayed) {
+            if (check_pin_status == PIN_NEED_CHECK) {
+                do {
+                    //INF("wait state %d\n", check_pin_status);
+                    usleep(200*1000);
+                } while (check_pin_status != PIN_CHECK_SUCCESS &&
+                     running);
+                ret = AM_CA_DVRReplay(play.cas_session, cryptoPara);
+            }
+            if (!ret) {
+                play.replayed = 1;
+            } else {
+                cryptoPara->buf_len = cryptoPara->buf_in.size;
+                cryptoPara->buf_out.size = cryptoPara->buf_in.size;
+                return 0;
+            }
+        }
+        if (cryptoPara->offset != 0) {
+
+            ret = AM_CA_DVRDecrypt(play.cas_session, cryptoPara);
+            cryptoPara->buf_out.addr = cryptoPara->buf_in.addr;
+            if (ret) {
+                cryptoPara->buf_len = 0;
+                cryptoPara->buf_out.size = 0;
+                ERR("%s failed at line %d\n", __func__, __LINE__);
+                return -1;
+            }
+            cryptoPara->new_position = 0;
+            ret = AM_CA_DVRReplay(play.cas_session, cryptoPara);
+            if (ret) {
+                cryptoPara->buf_len = cryptoPara->buf_in.size;
+                cryptoPara->buf_out.size = cryptoPara->buf_in.size;
+                return 0;
+            }
+        }
+    }
+    ret = AM_CA_DVRDecrypt(play.cas_session, cryptoPara);
+    cryptoPara->buf_out.addr = cryptoPara->buf_in.addr;
+    if (ret) {
+        cryptoPara->buf_len = 0;
+        cryptoPara->buf_out.size = 0;
+        ERR("%s failed at line %d\n", __func__, __LINE__);
+        return -1;
+    }
     return 0;
 }
 
@@ -930,7 +1050,7 @@ static int start_recording(int dev_no, dvb_service_info_t *prog, char *tspath)
             ERR("CAS RegisterEventCallback failed. ret = %d\r\n", error);
         }
 
-        tse_mode = get_cas_mode(recorder[dev_no].cas_session);
+//        tse_mode = get_cas_mode(recorder[dev_no].cas_session);
 
         if (g_vm_config.run) {
             watermark_test_config(g_vm_config.on,
@@ -1047,6 +1167,224 @@ static int start_recording(int dev_no, dvb_service_info_t *prog, char *tspath)
     return 0;
 }
 
+static int start_tse_recording(int dev_no, dvb_service_info_t *prog, char *tspath)
+{
+    DVR_WrapperRecordOpenParams_t rec_open_params;
+    DVR_WrapperRecordStartParams_t rec_start_params;
+    DVR_WrapperPidsInfo_t *pids_info;
+    bool tse_mode = true;
+    int tse_key_mode = -1;
+    //char cmd[256];
+    int error;
+
+    AM_CA_ServiceInfo_t cas_para;
+    CA_SERVICE_TYPE_t service_type = SERVICE_PVR_RECORDING;
+
+    UNUSED(dev_no);
+    DVR_WrapperRecord_t recorder_session = NULL;
+
+    if (dev_no >= MAX_REC_NUM) {
+        ERR("wrong device no %d\n", dev_no);
+        return -1;
+    }
+    memset(&rec_open_params, 0, sizeof(DVR_WrapperRecordOpenParams_t));
+
+    rec_open_params.dmx_dev_id = dev_no;
+    rec_open_params.segment_size = 188 * 1024 * 1024;/*188MB*/
+    rec_open_params.max_size = size;
+    rec_open_params.max_time = duration;
+    rec_open_params.event_fn = RecEventHandler;
+    rec_open_params.event_userdata = "rec0";
+    rec_open_params.flags = 0;
+    rec_open_params.force_sysclock = true;
+    rec_open_params.flush_size = 188 * 1024;
+
+    if (is_timeshifting(mode)) {
+        rec_open_params.flags |= DVR_RECORD_FLAG_ACCURATE;
+        service_type = SERVICE_PVR_TIMESHIFT_RECORDING;
+    }
+    rec_open_params.flags |= DVR_RECORD_FLAG_INDEXED;
+
+    strncpy(rec_open_params.location, tspath, sizeof(rec_open_params.location));
+    rec_open_params.location[sizeof(rec_open_params.location)-1] = '\0';
+
+    rec_open_params.is_timeshift = (is_timeshifting(mode)) ? DVR_TRUE : DVR_FALSE;
+
+    if (prog->scrambled) {
+        rec_open_params.flags |= DVR_RECORD_FLAG_EXT_TSEENC;
+        rec_open_params.flags |= DVR_RECORD_FLAG_SCRAMBLED;
+        rec_open_params.crypto_data = &recorder[dev_no].cas_session;
+        rec_open_params.crypto_fn = encrypt_callback;
+        if (dev_no == 0 || dev_no == 1) {
+            rec_open_params.tse_dmx_dev_id = 4;
+            rec_open_params.fta_dmx_dev_id = 5;
+        } else if(dev_no == 2) {
+            rec_open_params.tse_dmx_dev_id = 6;
+            rec_open_params.fta_dmx_dev_id = 7;
+        } else {
+            ERR( "recorder open fail. don't support this dev = (0x%x)\n", dev_no);
+            return -1;
+        }
+    }
+
+    error = dvr_wrapper_open_record(&recorder_session, &rec_open_params);
+    if (error) {
+        ERR( "recorder open fail = (0x%x)\n", error);
+        return -1;
+    }
+    recorder[dev_no].dvr_session = (void *)recorder_session;
+
+    INF( "Starting %s recording %p [%ld secs/%llu bytes] [%s.ts]\n",
+       (is_timeshifting(mode))? "timeshift" : "normal",
+       recorder_session,
+       rec_open_params.max_time,
+       rec_open_params.max_size,
+       rec_open_params.location);
+
+    memset(&rec_start_params, 0, sizeof(rec_start_params));
+
+    if (prog->scrambled) {
+        void *buf = NULL;
+
+        error = AM_CA_OpenSession(g_cas_handle, &recorder[dev_no].cas_session, service_type);
+        if (error) {
+            ERR("CAS open session failed. ret = %d\r\n", error);
+            dvr_wrapper_close_record(recorder_session);
+            return -1;
+        }
+        error = AM_CA_RegisterEventCallback(recorder[dev_no].cas_session, cas_event_cb);
+        if (error) {
+            ERR("CAS RegisterEventCallback failed. ret = %d\r\n", error);
+        }
+
+//        tse_mode = get_cas_mode(recorder[dev_no].cas_session);
+//        INF("get_cas_mode return  tse_mode: %d\r\n", tse_mode);
+
+
+        if (g_vm_config.run) {
+            watermark_test_config(g_vm_config.on,
+            g_vm_config.config,
+            g_vm_config.strength);
+        }
+
+        if (g_oc_config.run) {
+            output_control_test_config(g_oc_config.flag,
+                           g_oc_config.analog,
+                           g_oc_config.cgmsa,
+                           g_oc_config.emicci);
+        }
+
+        INF("set AM_CA_SetEmmPid: %#x\n", prog->i_ca_pid);
+
+        error = AM_CA_SetEmmPid(g_cas_handle, dev_no, prog->i_ca_pid);
+        if (error) {
+            ERR("CAS set emm PID failed. ret = %d\r\n", error);
+            return -1;
+        }
+
+        memset(&cas_para, 0x0, sizeof(AM_CA_ServiceInfo_t));
+        cas_para.dmx_dev = dev_no;
+        cas_para.dvr_dev = rec_open_params.tse_dmx_dev_id;
+
+        cas_para.service_id = prog->i_program_num;
+        cas_para.service_type = service_type;
+        cas_para.ecm_pid = prog->i_ecm_pid[0];
+        cas_para.stream_pids[0] = prog->i_video_pid;
+        cas_para.stream_pids[1] = prog->i_audio_pid;
+        cas_para.stream_num = 2;
+        if (prog->private_data[0]) {
+            // parser algo from pmt, use for descramble
+            memcpy(cas_para.ca_private_data, prog->private_data, prog->private_data[0]);
+        }
+        cas_para.ca_private_data_len = prog->private_data[0];
+
+        INF("start_recording,i_program_num=%d,ca_private_data[0]=%d,[2]=0x%x,vpid=0x%x,apid=0x%x\n", prog->i_program_num,
+            cas_para.ca_private_data[0], cas_para.ca_private_data[2], prog->i_video_pid, prog->i_audio_pid);
+
+        if (prog->service_type == IPTV_TYPE) {
+            cas_para.service_mode = SERVICE_IPTV;
+            INF("IPTV service mode:%d\n", cas_para.service_mode);
+        } else {
+            cas_para.service_mode = SERVICE_DVB;
+            INF("DVB service mode:%d\n", cas_para.service_mode);
+        }
+        error = AM_CA_DVRStart(recorder[dev_no].cas_session, &cas_para);
+        if (error) {
+            ERR("CAS start DVR failed. ret = %d\r\n", error);
+            AM_CA_CloseSession(recorder[dev_no].cas_session);
+            recorder[dev_no].cas_session = 0;
+            dvr_wrapper_close_record(recorder_session);
+            return -1;
+        }
+        if (true == tse_mode) {
+            tse_key_mode = get_tse_key_mode(recorder[dev_no].cas_session);
+            INF("get_tse_key_mode return tse_key_mode:%d\n", tse_key_mode);
+            switch (tse_key_mode) {
+            case 0:
+            case 2:
+                tse_key_mode = 2;
+            break;
+            case 1:
+            case 3:
+                tse_key_mode = 3;
+            break;
+            default:
+                INF("invalid tse key mode = %d", tse_key_mode);
+                dvr_wrapper_close_record(recorder_session);
+                return -1;
+            }
+            error = dvr_wrapper_ioctl_record(recorder_session, DVR_RECORD_CMD_ENC_CHANGE_SCB , &tse_key_mode, sizeof(tse_key_mode));
+            if (error) {
+                INF("Set scb fail = (%#x)", error);
+                dvr_wrapper_close_record(recorder_session);
+                return -1;
+            }
+            g_tse_key_mode[dev_no] = tse_key_mode;
+        }
+
+    }
+
+    pids_info = &rec_start_params.pids_info;
+    pids_info->nb_pids = 2;
+    pids_info->pids[0].pid = prog->i_video_pid;
+    pids_info->pids[1].pid = prog->i_audio_pid;
+
+    DVR_VideoFormat_t dvb_vfmt;
+    if (!convert_video_codec_fmt_am2dvb(prog->i_vformat, &dvb_vfmt)) {
+        ERR("can not convert am video codec type(%d) to dtv", prog->i_vformat);
+    }
+    pids_info->pids[0].type = DVR_STREAM_TYPE_VIDEO << 24 | dvb_vfmt;
+
+    DVR_AudioFormat_t dvb_afmt;
+    if (!convert_audio_codec_fmt_am2dvb(prog->i_aformat, &dvb_afmt)) {
+        ERR("can not convert am audio codec type(%d) to dtv", prog->i_aformat);
+    }
+    pids_info->pids[1].type = DVR_STREAM_TYPE_AUDIO << 24 | dvb_afmt;
+    if (prog->scrambled && true == tse_mode) {
+        pids_info->pids[0].type |= 3 << 22;
+        pids_info->pids[1].type |= 3 << 22;
+    }
+
+    error = dvr_wrapper_start_record(recorder_session, &rec_start_params);
+    if (error)
+    {
+        ERR( "recorder start fail = (0x%x)\n", error);
+        dvr_wrapper_close_record(recorder_session);
+        AM_CA_CloseSession(recorder[dev_no].cas_session);
+        recorder[dev_no].cas_session = 0;
+        return -1;
+    }
+#if 1   /* test to not set scb. */
+    if (prog->scrambled) {
+        int * args = (int*)malloc(sizeof(int));
+        *args = dev_no;
+        pthread_create(&gScbUpdateThread[dev_no], NULL, scbUpdate_thread, args);
+    }
+
+#endif
+    return 0;
+}
+
 static bool get_cas_mode(CasSession session)
 {
     bool is_tse_mode = false;
@@ -1057,7 +1395,7 @@ static bool get_cas_mode(CasSession session)
 
     if (session)
         AM_CA_Ioctl(session, IOCTRL_INVOKE_GET_CAS_MODE, out_json, MAX_JSON_LEN);
-    INF("%s, IOCTRL_INVOKE_GET_CAS_MODE:%s\n, out_json=%s\n", __func__, IOCTRL_INVOKE_GET_CAS_MODE, out_json);
+    //INF("%s, IOCTRL_INVOKE_GET_CAS_MODE:%s\n, out_json=%s\n", __func__, IOCTRL_INVOKE_GET_CAS_MODE, out_json);
 
     input = cJSON_Parse(out_json);
     item = cJSON_GetObjectItemCaseSensitive(input, ITEM_DVR_CAS_MODE);
@@ -1069,10 +1407,70 @@ static bool get_cas_mode(CasSession session)
         } else if (strncmp(item->valuestring, "tse", 3) == 0) {
             is_tse_mode = true;
         }
-        INF("%s: string: %s, is_tse_mode=%d\n", __func__, item->valuestring, is_tse_mode);
+        //INF("%s: string: %s, is_tse_mode=%d\n", __func__, item->valuestring, is_tse_mode);
     }
     cJSON_Delete(input);
     return is_tse_mode;
+}
+
+static int set_cas_mode(uint8_t is_tse_mode)
+{
+    cJSON *input = NULL;
+    cJSON *item = NULL;
+    char in_json[MAX_JSON_LEN];
+    in_json[0] = '\0';
+    char out_json[MAX_JSON_LEN];
+    out_json[0] = '\0';
+
+    INF("set_cas_mode to tse: %d\n\n", is_tse_mode);
+
+    input = cJSON_CreateObject();
+    item = cJSON_CreateString(VMX_CAS_STRING);
+    cJSON_AddItemToObject(input, ITEM_CAS, item);
+    item = cJSON_CreateString(ITEM_SET_CAS_MODE);
+    cJSON_AddItemToObject(input, ITEM_CMD, item);
+    item = cJSON_CreateNumber(is_tse_mode);
+    cJSON_AddItemToObject(input, ITEM_DVR_CAS_MODE, item);
+
+    cJSON_PrintPreallocated(input, in_json, MAX_JSON_LEN, 1);
+    AM_CA_Ioctl(0, in_json, out_json, MAX_JSON_LEN);
+    INF("out_json:\n%s\n", out_json);
+
+    return 0;
+}
+
+static int get_tse_key_mode(CasSession session)
+{
+    cJSON *input = NULL;
+    cJSON *item = NULL;
+    char in_json[MAX_JSON_LEN];
+    in_json[0] = '\0';
+    char out_json[MAX_JSON_LEN];
+    out_json[0] = '\0';
+    int tse_key_mode = -1;
+
+    input = cJSON_CreateObject();
+    item = cJSON_CreateString(VMX_CAS_STRING);
+    cJSON_AddItemToObject(input, ITEM_CAS, item);
+    item = cJSON_CreateString(ITEM_GET_TSE_KEY_MODE);
+    cJSON_AddItemToObject(input, ITEM_CMD, item);
+    cJSON_PrintPreallocated(input, in_json, MAX_JSON_LEN, 1);
+
+    if (session)
+        AM_CA_Ioctl(session, in_json, out_json, MAX_JSON_LEN);
+
+    //INF("ITEM_GET_TSE_KEY_MODE,in_json:%s,out_json=%s\n", in_json, out_json);
+    cJSON_Delete(input);
+
+    input = cJSON_Parse(out_json);
+    item = cJSON_GetObjectItemCaseSensitive(input, ITEM_TSE_KEY_MODE);
+
+    //INF("get_tse_key_mode: item->type : %d, item->valueint: %d, item->valueint: %f, item->valuestring: %s\n", item->type, item->valueint, item->valuedouble, item->valuestring);
+
+    tse_key_mode = item->valueint;
+    cJSON_Delete(input);
+
+    return tse_key_mode;
 }
 
 static int show_cardno(void)
@@ -1409,6 +1807,7 @@ static int stop_recording(int dev_no)
 {
     int ret;
     CasSession cas_session = recorder[dev_no].cas_session;
+    bool tse_mode = g_indexer;
 
     INF("stop_recording, dev_no=%d\n", dev_no);
 
@@ -1424,7 +1823,7 @@ static int stop_recording(int dev_no)
         return -1;
     }
     if (cas_session) {
-        bool tse_mode = get_cas_mode(cas_session);
+//        bool tse_mode = get_cas_mode(cas_session);
         AM_CA_DVRStop(cas_session);
 
         if (!tse_mode && !g_nosmp) {
@@ -1441,6 +1840,36 @@ static int stop_recording(int dev_no)
 
     return 0;
 }
+
+static int stop_tse_recording(int dev_no)
+{
+    int ret;
+    CasSession cas_session = recorder[dev_no].cas_session;
+
+    INF("stop_tse_recording, dev_no=%d\n", dev_no);
+
+    if (dev_no >= MAX_REC_NUM) {
+      ERR("wrong device no %d\n", dev_no);
+      return -1;
+    }
+
+    ret = dvr_wrapper_stop_record((DVR_WrapperRecord_t *)recorder[dev_no].dvr_session);
+    ret |= dvr_wrapper_close_record((DVR_WrapperRecord_t *)recorder[dev_no].dvr_session);
+    if (ret) {
+        ERR("stop/close record failed:%d\n", ret);
+        return -1;
+    }
+    if (cas_session) {
+        AM_CA_DVRStop(cas_session);
+        AM_CA_CloseSession(cas_session);
+    }
+
+    memset(&recorder[dev_no], 0, sizeof(CasTestSession));
+    g_tse_key_mode[dev_no] = -1;
+
+    return 0;
+}
+
 
 static int get_dvr_info(char *location, int *apid, int *afmt, int *vpid, int *vfmt)
 {
@@ -1574,7 +2003,7 @@ static int start_playback(void *params, int scrambled, int pause)
         preParam.dmx_dev = play_params.dmx_dev_id;
         AM_CA_DVRSetPreParam(play.cas_session, &preParam);
 
-        tse_mode = get_cas_mode(play.cas_session);
+//        tse_mode = get_cas_mode(play.cas_session);
 
         if (!tse_mode && !g_nosmp) {
             play.secmem_session = AM_CA_CreateSecmem(
@@ -1670,7 +2099,7 @@ static int start_playback(void *params, int scrambled, int pause)
 
     play.replayed = 0;
     if (scrambled) {
-        play_params.crypto_fn = decrypt_callback;
+        play_params.crypto_fn = decrypt_block_callback;
         play_params.crypto_data = NULL;
     }
     play_params.block_size = block_size;
@@ -1690,6 +2119,177 @@ static int start_playback(void *params, int scrambled, int pause)
                dvr_wrapper_set_playback_secure_buffer(player, sec_buf, sec_buf_size);
            }
        }
+       INF( "Starting playback\n");
+
+       error = dvr_wrapper_start_playback(player, play_flag, &play_pids);
+       if (error)
+       {
+          ERR( "Start play failed, error %d\n", error);
+       }
+     }
+
+    return 0;
+}
+
+static int start_tse_playback(void *params, int scrambled, int pause)
+{
+    DVR_WrapperPlayback_t player = NULL;
+    DVR_PlaybackPids_t play_pids;
+    DVR_WrapperPlaybackOpenParams_t play_params;
+    am_tsplayer_handle tsplayer_handle = 0;
+    int vpid = 1024, apid = 1025, vfmt = 0, afmt = 0;
+    int error;
+
+    CA_SERVICE_TYPE_t service_type = SERVICE_PVR_PLAY;
+
+    memset(&play_params, 0, sizeof(play_params));
+    memset(&play_pids, 0, sizeof(play_pids));
+
+    play_pids.video.type = DVR_STREAM_TYPE_VIDEO;
+    play_pids.audio.type = DVR_STREAM_TYPE_AUDIO;
+
+    if (is_timeshifting(mode)) {
+        dvb_service_info_t *prog = (dvb_service_info_t *)params;
+        strncpy(play_params.location, pfilename, sizeof(play_params.location));
+        play_params.location[sizeof(play_params.location)-1] = '\0';
+        play_params.is_timeshift = DVR_TRUE;
+        play_params.dmx_dev_id = DMX_DEV_NO_2ND;
+
+        vpid = prog->i_video_pid;
+        DVR_VideoFormat_t dvb_vfmt;
+        if (!convert_video_codec_fmt_am2dvb(prog->i_vformat, &dvb_vfmt)) {
+            ERR("can not convert am video codec type(%d) to dtv", prog->i_vformat);
+        }
+        vfmt = dvb_vfmt;
+
+        apid = prog->i_audio_pid;
+        DVR_AudioFormat_t dvb_afmt;
+        if (!convert_audio_codec_fmt_am2dvb(prog->i_aformat, &dvb_afmt)) {
+            ERR("can not convert am audio codec type(%d) to dtv", prog->i_aformat);
+        }
+        afmt = dvb_afmt;
+
+        service_type = SERVICE_PVR_TIMESHIFT_PLAY;
+    } else {
+        strncpy(play_params.location, params, sizeof(play_params.location));
+        play_params.location[sizeof(play_params.location)-1] = '\0';
+        play_params.is_timeshift = DVR_FALSE;
+        play_params.dmx_dev_id = DMX_DEV_NO;
+        get_dvr_info(params, &apid, &afmt, &vpid, &vfmt);
+
+    }
+    INF("vpid:%#x vfmt:%d apid:%#x afmt:%d\n", vpid, vfmt, apid, afmt);
+
+    if (scrambled) {
+        error = AM_CA_OpenSession(
+            g_cas_handle,
+            &play.cas_session,
+            service_type);
+        INF("%s open cas session:%#zx, start cas, return:%d\n",
+            __func__, play.cas_session, error);
+        if (error) {
+            ERR("CAS open session failed. ret = %d\r\n", error);
+            return -1;
+        }
+        AM_CA_RegisterEventCallback(play.cas_session, cas_event_cb);
+
+        // dvr playback need set demux id to cas hal plugin
+        AM_CA_PreParam_t preParam;
+        preParam.dmx_dev = play_params.dmx_dev_id;
+        preParam.stream_pids[0] = vpid;
+        preParam.stream_pids[1] = apid;
+        preParam.stream_num =2;
+        AM_CA_DVRSetPreParam(play.cas_session, &preParam);
+    }
+
+    play_pids.video.pid = vpid;
+    play_pids.video.format = vfmt;
+    play_pids.audio.pid = apid;
+    play_pids.audio.format = afmt;
+
+    play_params.event_fn = PlayEventHandler;
+    play_params.event_userdata = "play0";
+
+     /*open TsPlayer*/
+    {
+       uint32_t versionM = 0, versionL = 0;
+       am_tsplayer_init_params init_param =
+       {
+          .source = TS_MEMORY,
+          .dmx_dev_id = DMX_DEV_NO,
+          .event_mask = 0,
+               /*AM_TSPLAYER_EVENT_TYPE_PTS_MASK
+             | AM_TSPLAYER_EVENT_TYPE_DTV_SUBTITLE_MASK
+             | AM_TSPLAYER_EVENT_TYPE_USERDATA_AFD_MASK
+             | AM_TSPLAYER_EVENT_TYPE_VIDEO_CHANGED_MASK
+             | AM_TSPLAYER_EVENT_TYPE_AUDIO_CHANGED_MASK
+             | AM_TSPLAYER_EVENT_TYPE_DATA_LOSS_MASK
+             | AM_TSPLAYER_EVENT_TYPE_DATA_RESUME_MASK
+             | AM_TSPLAYER_EVENT_TYPE_SCRAMBLING_MASK
+             | AM_TSPLAYER_EVENT_TYPE_FIRST_FRAME_MASK,*/
+       };
+       if (is_timeshifting(mode)) {
+           init_param.dmx_dev_id = DMX_DEV_NO_2ND;
+       }
+
+       if (scrambled) {
+           init_param.drmmode = TS_INPUT_BUFFER_TYPE_TVP;
+       }
+
+       am_tsplayer_result result =
+          AmTsPlayer_create(init_param, &tsplayer_handle);
+       INF( "open TsPlayer %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+
+       result = AmTsPlayer_setSurface(tsplayer_handle, (void *)&video_tunnel_id);
+       INF( "set surface %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+       result = AmTsPlayer_getVersion(&versionM, &versionL);
+       INF( "TsPlayer version(%d.%d) %s, result(%d)\n",
+          versionM, versionL,
+          (result)? "FAIL" : "OK",
+          result);
+
+       result = AmTsPlayer_registerCb(tsplayer_handle,
+          tsplayer_callback,
+          "tsp0");
+       INF( " AmTsPlayer_registerCb %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+
+       result = AmTsPlayer_setWorkMode(tsplayer_handle, TS_PLAYER_MODE_NORMAL);
+       INF( " TsPlayer set Workmode NORMAL %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+       if (scrambled) {
+           AmTsPlayer_setParams(tsplayer_handle, AM_TSPLAYER_KEY_VIDEO_SECLEVEL, &seclev);
+           AmTsPlayer_setParams(tsplayer_handle, AM_TSPLAYER_KEY_AUDIO_SECLEVEL, &seclev);
+           INF( "%s secure level: %#x\n ", __func__, seclev);
+           CA_DEBUG(1,"%s secure level: %#x\n ", __func__, seclev);
+       }
+       result = AmTsPlayer_setSyncMode(tsplayer_handle, TS_SYNC_PCRMASTER );
+       INF( " TsPlayer set Syncmode PCRMASTER %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+
+#ifdef ANDROID
+       am_tsplayer_audio_patch_manage_mode audio_mode = AUDIO_PATCH_MANAGE_FORCE_ENABLE;
+       result = AmTsPlayer_setParams(tsplayer_handle,
+                AM_TSPLAYER_KEY_SET_AUDIO_PATCH_MANAGE_MODE,
+                &audio_mode);
+       INF( " TsPlayer set audio patch %s, result(%d)\n", (result)? "FAIL" : "OK", result);
+#endif
+       play_params.playback_handle = (Playback_DeviceHandle_t)tsplayer_handle;
+       play.player_session = tsplayer_handle;
+    }
+
+    play.replayed = 0;
+    if (scrambled) {
+        play_params.crypto_fn = decrypt_tse_callback;
+        play_params.crypto_data = NULL;
+    }
+    play_params.block_size = block_size;
+    play_params.control_speed_enable = true;
+    error = dvr_wrapper_open_playback(&player, &play_params);
+    if (!error)
+    {
+       //DVR_PlaybackFlag_t play_flag = (is_timeshifting(mode))? DVR_PLAYBACK_STARTED_PAUSEDLIVE : 0;
+       DVR_PlaybackFlag_t play_flag = (pause)? DVR_PLAYBACK_STARTED_PAUSEDLIVE : 0;
+       play_flag = play_flag | DVR_PLAYBACK_FLAG_INDEXED;
+       play.dvr_session = (void *)player;
+
        INF( "Starting playback\n");
 
        error = dvr_wrapper_start_playback(player, play_flag, &play_pids);
@@ -1755,7 +2355,7 @@ static int stop_playback(void)
     INF("stop_playback ==\n");
     dvr_wrapper_stop_playback((DVR_WrapperPlayback_t *)play.dvr_session);
     if (play.cas_session) {
-        bool tse_mode = get_cas_mode(play.cas_session);
+        bool tse_mode = g_indexer;
         AM_CA_DVRStopReplay(play.cas_session);
 
         if (!tse_mode && !g_nosmp) {
@@ -1779,6 +2379,7 @@ static void usage(int argc, char *argv[])
     INF("Usage: local     : %s local <tsfile> <prog_idx>\n", argv[0]);
     INF("Usage: playback  : %s dvrplay <tsfile> <scramble_flag>\n", argv[0]);
     INF("Usage: NOSMP=1   : S1A part don't use smp feature. need export it.\n");
+    INF("Usage: INDEXER=1 : Use Indexr mode in DVR.\n");
 }
 
 static int cas_test_term(void)
@@ -1877,6 +2478,9 @@ int main(int argc, char *argv[])
     char *nosmp = getenv("NOSMP");
     g_nosmp = 0;
 
+    char *indexer = getenv("INDEXER");
+    g_indexer = 0;
+
     if (secdvr) {
         secure_dvr = atoi(secdvr);
         if (secure_dvr) {
@@ -1896,6 +2500,14 @@ int main(int argc, char *argv[])
         g_nosmp = 1;
         INF("No smp part is found such as S1A T6d etc.\n");
 #endif
+    }
+
+
+    if (indexer) {
+        g_indexer = atoi(indexer);
+        if (g_indexer) {
+            INF("enable indexer mode\n");
+        }
     }
 
     if (argc < 3) {
@@ -1980,6 +2592,8 @@ int main(int argc, char *argv[])
     }
 
     ret = dvb_init();
+    set_cas_mode(g_indexer);
+
     int max_try = 5;
     if (!ret) {
         while (max_try-- > 0) {
@@ -2072,8 +2686,11 @@ int main(int argc, char *argv[])
             tspath, scrambled);
 
         dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_DMA0);
-
-        ret = start_playback(tspath, scrambled, 0);
+        if (g_indexer) {
+            ret = start_tse_playback(tspath, scrambled, 0);
+            } else {
+            ret = start_playback(tspath, scrambled, 0);
+            }
         if (ret) {
             INF("@@@start_playback failed and exit with %d\n", ret);
             cas_test_term();
@@ -2213,7 +2830,11 @@ int main(int argc, char *argv[])
                         INF("try to record prog->scrambled=%d,dvr_dev_no=%d, dmx_src=%d\r\n",
                             prog->scrambled, dvr_dev_no, dmx_src);
                         dvb_set_demux_source(dvr_dev_no, dmx_src);
-                        ret = start_recording(dvr_dev_no, prog, tspath);
+                        if (g_indexer) {
+                            ret = start_tse_recording(dvr_dev_no, prog, tspath);
+                        } else {
+                            ret = start_recording(dvr_dev_no, prog, tspath);
+                        }
                         if (!ret) {
                             mode |= RECORDING;
                             rec_status |= (1 << dvr_dev_no);
@@ -2236,12 +2857,17 @@ int main(int argc, char *argv[])
                     INF("dvrrecord dvr_dev_no is not correct value!\r\n");
                     continue;
                 }
-                ret = stop_recording(dvr_dev_no);
+                rec_status &= ~(1 << dvr_dev_no);
+                if (rec_status == 0) {
+                    mode &= ~RECORDING;
+                }
+
+                if (g_indexer) {
+                    ret = stop_tse_recording(dvr_dev_no);
+                }else {
+                    ret = stop_recording(dvr_dev_no);
+                }
                 if (!ret) {
-                    rec_status &= ~(1 << dvr_dev_no);
-                    if (rec_status == 0) {
-                        mode &= ~RECORDING;
-                    }
                     INF("recording%d stopped\n", dvr_dev_no);
                 } else {
                     INF("recording%d stop failed:%d\n", dvr_dev_no, ret);
@@ -2264,12 +2890,32 @@ int main(int argc, char *argv[])
                     }
 
                     dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_TS0 + input_dev_no);
-                    ret = start_recording(DVR_DEV_NO, prog, tspath);
+                    if (g_indexer) {
+                        ret = start_tse_recording(DVR_DEV_NO, prog, tspath);
+                    } else {
+                        ret = start_recording(DVR_DEV_NO, prog, tspath);
+                    }
 
                     if (!ret) {
                         rec_status |= (1 << DVR_DEV_NO);
                         INF("recording-%d started\n", DVR_DEV_NO);
+                    } else {
+                        INF("recording-%d failed. return.\n", DVR_DEV_NO);
+                        rec_status &= (1 << DVR_DEV_NO);
+                        stop_playback();
+                        if (g_indexer) {
+                            ret = stop_tse_recording(DVR_DEV_NO);
+                        }else {
+                            ret = stop_recording(DVR_DEV_NO);
+                        }
+                        INF("recording%d stopped, ret: %d\n", DVR_DEV_NO,ret);
+                        mode = LIVE;
+                        dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_TS0_1 + input_dev_no);
+                        start_descrambling(prog);
+                        start_liveplay(prog);
+                        continue;
                     }
+
 
                     INF("timeshift%d before play\n", dvr_dev_no);
                     //amsysfs_set_sysfs_str(TSN_PATH, TSN_IPTV);
@@ -2277,11 +2923,26 @@ int main(int argc, char *argv[])
                     INF("timeshift%d begin play\n", dvr_dev_no);
 
                     dvb_set_demux_source(DMX_DEV_NO_2ND, DVB_DEMUX_SOURCE_DMA1);
-                    ret = start_playback(prog, prog->scrambled, 0);
+                    if (g_indexer) {
+                        ret = start_tse_playback(prog, prog->scrambled, 0);
+                    } else {
+                        ret = start_playback(prog, prog->scrambled, 0);
+                    }
                     if (ret) {
                         INF("@@@start_playback failed and exit with %d\n", ret);
-                        cas_test_term();
-                        exit(0);
+                        rec_status &= (1 << DVR_DEV_NO);
+                        stop_playback();
+                        if (g_indexer) {
+                            ret = stop_tse_recording(DVR_DEV_NO);
+                        }else {
+                            ret = stop_recording(DVR_DEV_NO);
+                        }
+                        INF("recording%d stopped, ret: %d\n", DVR_DEV_NO,ret);
+                        mode = LIVE;
+                        dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_TS0_1 + input_dev_no);
+                        start_descrambling(prog);
+                        start_liveplay(prog);
+                        continue;
                     }
 
 
@@ -2290,8 +2951,14 @@ int main(int argc, char *argv[])
                 }
             } else if (!strncmp(buf, "tsstop", 6)) {
                 if (is_timeshifting(mode)) {
+
+                    rec_status &= (1 << DVR_DEV_NO);
                     stop_playback();
-                    ret = stop_recording(DVR_DEV_NO);
+                    if (g_indexer) {
+                        ret = stop_tse_recording(DVR_DEV_NO);
+                    }else {
+                        ret = stop_recording(DVR_DEV_NO);
+                    }
                     INF("recording%d stopped, ret: %d\n", DVR_DEV_NO,ret);
                     mode = LIVE;
                     dvb_set_demux_source(DMX_DEV_NO, DVB_DEMUX_SOURCE_TS0_1 + input_dev_no);

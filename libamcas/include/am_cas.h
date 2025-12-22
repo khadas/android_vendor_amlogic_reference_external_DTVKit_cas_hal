@@ -94,6 +94,8 @@ typedef struct {
 /**\brief ca dvr pre information*/
 typedef struct {
   uint8_t dmx_dev;      /**< The demux device's index.*/
+  uint16_t stream_pids[MAX_CHAN_COUNT];  /**< Elementary streams' index.*/
+  uint32_t stream_num;	/**< Elementary streams' number.*/
 } AM_CA_PreParam_t;
 
 
@@ -122,6 +124,7 @@ typedef struct AM_CA_CryptoPara_s {
     CA_DVR_Buffer_t buf_in;                        /**< Input data buffer.*/
     CA_DVR_Buffer_t buf_out;                       /**< Output data buffer.*/
     size_t      buf_len;                         /**< Output data size in bytes.*/
+    int         new_position;                    /**< Notify of processing starting from new position.*/
 }AM_CA_CryptoPara_t;
 
 /**\brief Section of the table for CAS*/
