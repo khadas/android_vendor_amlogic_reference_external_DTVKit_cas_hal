@@ -435,6 +435,7 @@ static void *scbUpdate_thread(void *arg)
     free (arg);
     int record_is_running =1;
     int error = 0;
+    pthread_detach(pthread_self());
 
     while (record_is_running) {
         if (recorder[dev_no].cas_session) {
@@ -1370,8 +1371,12 @@ static int start_tse_recording(int dev_no, dvb_service_info_t *prog, char *tspat
     {
         ERR( "recorder start fail = (0x%x)\n", error);
         dvr_wrapper_close_record(recorder_session);
-        AM_CA_CloseSession(recorder[dev_no].cas_session);
+        if (recorder[dev_no].cas_session) {
+            AM_CA_DVRStop(recorder[dev_no].cas_session);
+            AM_CA_CloseSession(recorder[dev_no].cas_session);
+        }
         recorder[dev_no].cas_session = 0;
+
         return -1;
     }
 #if 1   /* test to not set scb. */
