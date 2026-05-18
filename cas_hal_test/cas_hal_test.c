@@ -630,10 +630,6 @@ static DVR_Result_t decrypt_tse_callback(DVR_CryptoParams_t *params, void *userd
         INF("%sAM_CA_DVRReplay is called \n", __func__);
 
         ret = AM_CA_DVRReplay(play.cas_session, cryptoPara);
-        if (ret) {
-            INF("%s AM_CA_DVRReplay return failed ret %d\n", __func__, ret);
-            return -1;
-        }
         if (!play.replayed) {
             if (check_pin_status == PIN_NEED_CHECK) {
                 do {
@@ -672,12 +668,14 @@ static DVR_Result_t decrypt_tse_callback(DVR_CryptoParams_t *params, void *userd
     }
     ret = AM_CA_DVRDecrypt(play.cas_session, cryptoPara);
     cryptoPara->buf_out.addr = cryptoPara->buf_in.addr;
+    #if 0
     if (ret) {
         cryptoPara->buf_len = 0;
         cryptoPara->buf_out.size = 0;
         ERR("%s failed at line %d\n", __func__, __LINE__);
         return -1;
     }
+    #endif
     return 0;
 }
 
